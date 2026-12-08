@@ -81,6 +81,10 @@ type HealthCheckOptions struct {
 	// version checks are skipped. Teardown commands set it so an outdated
 	// cluster or kubectl cannot block the removal of an existing installation.
 	SkipKubernetesVersionChecks bool
+	// Context carries the invoking command's context (cmd.Context()) so that
+	// cancellation and deadlines reach the API calls the checks make. When it
+	// is nil the checks fall back to context.Background().
+	Context context.Context
 }
 
 type HealthChecker struct {
@@ -119,6 +123,16 @@ func NewHealthChecker(options *HealthCheckOptions) (*HealthChecker, error) {
 	hc.mctlCfg = mctlCfg
 
 	return hc, nil
+}
+
+// ctx returns the context the health checks pass to Kubernetes and Docker API
+// calls: the one supplied through HealthCheckOptions.Context, or
+// context.Background() when no caller supplied one.
+func (hc *HealthChecker) ctx() context.Context {
+	if hc.Options != nil && hc.Options.Context != nil {
+		return hc.Options.Context
+	}
+	return context.Background()
 }
 
 var linkDocCheck = map[string]string{
@@ -168,6 +182,7 @@ mesheryctl system check --operator
 			PrintLogs:  true,
 			IsPreRunE:  false,
 			Subcommand: cmd.Use,
+			Context:    cmd.Context(),
 		}
 		hc, err := NewHealthChecker(hco)
 		if err != nil {
@@ -345,7 +360,7 @@ func (hc *HealthChecker) runDockerHealthChecks() error {
 		}
 	} else {
 		// Try to ping the Docker daemon to verify it's actually running
-		_, err = dockerCli.Ping(context.Background())
+		_, err = dockerCli.Ping(hc.ctx())
 		if err != nil {
 			if endpointParts[1] != "//localhost" {
 				return wrapDockerContextError(err, hc)
@@ -411,7 +426,7 @@ func (hc *HealthChecker) runKubernetesAPIHealthCheck() error {
 
 	//Check whether kubernetes can be queried
 	podInterface := client.KubeClient.CoreV1().Pods("")
-	_, err = podInterface.List(context.TODO(), v1.ListOptions{})
+	_, err = podInterface.List(hc.ctx(), v1.ListOptions{})
 	if err != nil {
 		if hc.context.Platform == platformKubernetes { // increase failure count
 			failure++
@@ -696,7 +711,7 @@ func (hc *HealthChecker) runOperatorHealthChecks() error {
 			Resource: brokerResource,
 		}
 
-		brokerCR, err := clientMesh.DynamicKubeClient.Resource(brokerGVR).Namespace(utils.MesheryNamespace).Get(context.Background(), brokerName, v1.GetOptions{})
+		brokerCR, err := clientMesh.DynamicKubeClient.Resource(brokerGVR).Namespace(utils.MesheryNamespace).Get(hc.ctx(), brokerName, v1.GetOptions{})
 		if err != nil {
 			utils.Log.Info("!! Could not retrieve Meshery Broker CR")
 		} else {
