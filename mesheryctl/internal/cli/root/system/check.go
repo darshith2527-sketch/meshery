@@ -36,6 +36,7 @@ import (
 	"github.com/meshery/meshery/server/models"
 	meshkitutils "github.com/meshery/meshkit/utils"
 	meshkitkube "github.com/meshery/meshkit/utils/kubernetes"
+	corev1 "k8s.io/api/core/v1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -628,6 +629,72 @@ func isBrokerPodName(cleanedName string) bool {
 	return slices.Contains(brokerPodNames, cleanedName)
 }
 
+// podNotRunningReason returns "" when the pod is in the Running phase with
+// every container ready, and otherwise the reason it is not: the waiting or
+// terminated reason of the first unready container (CrashLoopBackOff,
+// ImagePullBackOff, Error, ...) or, failing that, the pod phase. A crash-looping
+// container usually leaves its pod in the Running phase, so the phase alone
+// cannot tell a healthy pod from one that keeps restarting.
+func podNotRunningReason(pod corev1.Pod) string {
+	ready := 0
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.Ready {
+			ready++
+			continue
+		}
+		if cs.State.Waiting != nil && cs.State.Waiting.Reason != "" {
+			return cs.State.Waiting.Reason
+		}
+		if cs.State.Terminated != nil && cs.State.Terminated.Reason != "" {
+			return cs.State.Terminated.Reason
+		}
+	}
+	if pod.Status.Phase != corev1.PodRunning {
+		if pod.Status.Phase == "" {
+			return "Unknown"
+		}
+		return string(pod.Status.Phase)
+	}
+	if total := len(pod.Spec.Containers); ready < total {
+		return fmt.Sprintf("%d/%d containers ready", ready, total)
+	}
+	return ""
+}
+
+// operatorComponentState records, for one Meshery Operator component, whether
+// any of its pods is running and, when none is, why the first one found is not.
+type operatorComponentState struct {
+	found   bool
+	running bool
+	detail  string
+}
+
+func (s *operatorComponentState) observe(pod corev1.Pod) {
+	s.found = true
+	if s.running {
+		return
+	}
+	reason := podNotRunningReason(pod)
+	if reason == "" {
+		s.running = true
+		s.detail = ""
+		return
+	}
+	if s.detail == "" {
+		s.detail = fmt.Sprintf("%s: %s", pod.GetName(), reason)
+	}
+}
+
+// notRunningMessage is the "!! <component> is not running" line, naming the
+// pod and its state when a pod exists but is not running.
+func (s operatorComponentState) notRunningMessage(component string) string {
+	msg := fmt.Sprintf("!! %s is not running", component)
+	if s.found && s.detail != "" {
+		msg += fmt.Sprintf(" (%s)", s.detail)
+	}
+	return msg
+}
+
 // runOperatorHealthChecks executes health-checks for Operators
 func (hc *HealthChecker) runOperatorHealthChecks() error {
 	if hc.Options.PrintLogs {
@@ -644,42 +711,42 @@ func (hc *HealthChecker) runOperatorHealthChecks() error {
 		return err
 	}
 
-	operatorCheck := false
-	brokerCheck := false
-	meshsyncCheck := false
+	var operator, broker, meshsync operatorComponentState
 
 	// Traverse the list of pods and check if the operator, broker and meshsync are running
-	// This loop is made because if the clusterIP is not public, then it can't be accessed from outside the cluster
+	// This loop is made because if the clusterIP is not public, then it can't be accessed from outside the cluster.
+	// A pod only counts once it is Running with every container ready: one that
+	// exists but is Pending or crash-looping is reported with its state.
 	for _, pod := range podList.Items {
 		name := utils.GetCleanPodName(pod.GetName())
 
 		if name == "meshery-operator" {
-			operatorCheck = true
+			operator.observe(pod)
 		}
 
 		if isBrokerPodName(name) {
-			brokerCheck = true
+			broker.observe(pod)
 		}
 
 		if name == "meshery-meshsync" {
-			meshsyncCheck = true
+			meshsync.observe(pod)
 		}
 	}
 
-	if !operatorCheck {
-		return errors.New("!! Meshery Operator is not running")
+	if !operator.running {
+		return errors.New(operator.notRunningMessage("Meshery Operator"))
 	} else {
 		utils.Log.Info("✓ Meshery Operator is running")
 	}
 
-	if !meshsyncCheck {
-		utils.Log.Info("!! Meshsync is not running")
+	if !meshsync.running {
+		utils.Log.Info(meshsync.notRunningMessage("Meshsync"))
 	} else {
 		utils.Log.Info("✓ Meshsync is running")
 	}
 
-	if !brokerCheck {
-		utils.Log.Info("!! Meshery Broker is not running")
+	if !broker.running {
+		utils.Log.Info(broker.notRunningMessage("Meshery Broker"))
 	} else {
 		utils.Log.Info("✓ Meshery Broker is running")
 
